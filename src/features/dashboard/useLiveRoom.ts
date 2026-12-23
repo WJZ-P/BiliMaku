@@ -83,6 +83,17 @@ function getTtsSpeechEventType(event: LiveEvent): TtsSpeechEventType | null {
   return event.type;
 }
 
+function enqueueLiveSpeech(event: LiveEvent, status: LiveStatusPayload, settings: TtsSettings) {
+  if (status.state !== "connected" || !settings.autoSpeak) return;
+  if (event.sessionId != null && event.sessionId !== status.sessionId) return;
+  const type = getTtsSpeechEventType(event);
+  if (!type || !settings.enabledEventTypes.includes(type)) return;
+
+  void enqueueSpeech(makeSpeechText(event), settings).catch((error) => {
+    console.error("bilimaku TTS playback failed", error);
+  });
+}
+
 export function useLiveRoomController() {
   const [status, setStatus] = useState<LiveStatusPayload>(initialStatus);
   const [room, setRoom] = useState<RoomConnectionInfo | null>(null);
@@ -102,13 +113,23 @@ export function useLiveRoomController() {
   const activitySaveChainRef = useRef<Promise<LiveActivityTotals>>(Promise.resolve({
     ...EMPTY_LIVE_ACTIVITY_TOTALS,
   }));
-  const countedEventIdsRef = useRef(new Set<string>());
+  const seenEventIdsRef = useRef(new Set<string>());
   const pendingActivityRef = useRef<LiveActivityTotals>({ ...EMPTY_LIVE_ACTIVITY_TOTALS });
   const activityFlushTimerRef = useRef<number | null>(null);
   const activityHydratedRef = useRef(false);
-  const lastSpokenId = useRef<string | null>(null);
+  const statusRef = useRef(status);
+  const ttsSettingsRef = useRef(ttsSettings);
   const startupAutoConnectStarted = useRef(false);
   const desktopRuntime = useMemo(() => isDesktopRuntime(), []);
+
+  // 连接成功和首批弹幕可能在同一次渲染前到达，监听器需要立即看到新状态。
+  const applyStatus = useCallback((next: LiveStatusPayload) => {
+    if (next.state === "disconnected" && statusRef.current.state !== "disconnected") {
+      cancelSpeech();
+    }
+    statusRef.current = next;
+    setStatus(next);
+  }, []);
 
   const applyMessageSettings = useCallback((next: LiveMessageSettings) => {
     messageSettingsRef.current = next;
@@ -137,7 +158,7 @@ export function useLiveRoomController() {
   const connect = useCallback(
     async (roomId: string) => {
       const numericRoomId = Number(roomId);
-      setStatus({
+      applyStatus({
         sessionId: 0,
         roomId: Number.isFinite(numericRoomId) ? numericRoomId : 0,
         state: "connecting",
@@ -157,7 +178,7 @@ export function useLiveRoomController() {
         return info;
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        setStatus({
+        applyStatus({
           sessionId: 0,
           roomId: Number.isFinite(numericRoomId) ? numericRoomId : 0,
           state: "error",
@@ -167,7 +188,7 @@ export function useLiveRoomController() {
         throw error;
       }
     },
-    [desktopRuntime],
+    [applyStatus, desktopRuntime],
   );
 
   useEffect(() => {
@@ -227,9 +248,10 @@ export function useLiveRoomController() {
     };
     Promise.all([
       listenToLiveEvents((event) => {
-        if (!active) return;
-        if (countedEventIdsRef.current.has(event.id)) return;
-        countedEventIdsRef.current.add(event.id);
+        if (!active || seenEventIdsRef.current.has(event.id)) return;
+        seenEventIdsRef.current.add(event.id);
+        // React 会合并同批的列表更新；逐条入队，避免后到的进房等事件盖掉弹幕。
+        enqueueLiveSpeech(event, statusRef.current, ttsSettingsRef.current);
         const increments = getActivityIncrement(event);
         if (increments.entrances || increments.messages || increments.gifts) {
           pendingActivityRef.current = addActivityTotals(
@@ -249,7 +271,7 @@ export function useLiveRoomController() {
       }),
       listenToLiveStatus((nextStatus) => {
         if (!active) return;
-        setStatus(nextStatus);
+        applyStatus(nextStatus);
       }),
       listenToPopularity((update) => {
         if (!active) return;
@@ -266,29 +288,25 @@ export function useLiveRoomController() {
       const snapshot = await getLiveConnectionStatus();
       if (active && snapshot.connected && snapshot.sessionId && snapshot.roomId) {
         setRoom(snapshot.room);
-        setStatus((current) =>
-          current.sessionId === 0
-            ? {
-                sessionId: snapshot.sessionId!,
-                roomId: snapshot.roomId!,
-                state: "connected",
-                message: "直播间已连接",
-                attempt: 0,
-              }
-            : current,
-        );
+        if (statusRef.current.sessionId === 0) {
+          applyStatus({
+            sessionId: snapshot.sessionId,
+            roomId: snapshot.roomId,
+            state: "connected",
+            message: "直播间已连接",
+            attempt: 0,
+          });
+        }
       } else if (active && snapshot.savedRoomId) {
         const savedRoomId = Number(snapshot.savedRoomId);
         if (Number.isSafeInteger(savedRoomId) && savedRoomId > 0) {
-          setStatus((current) =>
-            current.roomId === 0
-              ? {
-                  ...current,
-                  roomId: savedRoomId,
-                  message: "已从统一配置恢复上次使用的直播间",
-                }
-              : current,
-          );
+          if (statusRef.current.roomId === 0) {
+            applyStatus({
+              ...statusRef.current,
+              roomId: savedRoomId,
+              message: "已从统一配置恢复上次使用的直播间",
+            });
+          }
           if (snapshot.autoConnect && !startupAutoConnectStarted.current) {
             startupAutoConnectStarted.current = true;
             try {
@@ -310,7 +328,7 @@ export function useLiveRoomController() {
       flushPendingActivity();
       unlisteners.forEach((unsubscribe) => unsubscribe());
     };
-  }, [connect]);
+  }, [applyStatus, connect]);
 
   useEffect(() => {
     if (!desktopRuntime || status.state !== "connected" || status.sessionId === 0) {
@@ -344,49 +362,13 @@ export function useLiveRoomController() {
   useEffect(() => {
     const syncTtsSettings = (event: Event) => {
       const next = (event as CustomEvent<TtsSettings>).detail;
+      ttsSettingsRef.current = next;
       setTtsSettings(next);
       if (!next.autoSpeak) cancelSpeech();
     };
     window.addEventListener(TTS_SETTINGS_EVENT, syncTtsSettings);
     return () => window.removeEventListener(TTS_SETTINGS_EVENT, syncTtsSettings);
   }, []);
-
-  /**
-   * 自动播报属于直播会话，不应跟随某个页面的挂载与卸载。
-   * 因此切到设置、音色或悬浮窗页时，新弹幕仍会继续进入同一队列。
-   */
-  useEffect(() => {
-    const latest = events[0];
-    if (
-      status.state !== "connected"
-      || !latest
-      || lastSpokenId.current === latest.id
-    ) {
-      return;
-    }
-
-    // 无论当前类型是否启用，都先标记为已观测，避免修改设置时突然补播旧消息。
-    lastSpokenId.current = latest.id;
-    const speechEventType = getTtsSpeechEventType(latest);
-    if (
-      !ttsSettings.autoSpeak
-      || !speechEventType
-      || !ttsSettings.enabledEventTypes.includes(speechEventType)
-    ) {
-      return;
-    }
-
-    void enqueueSpeech(makeSpeechText(latest), ttsSettings).catch((error) => {
-      console.error("bilimaku TTS playback failed", error);
-    });
-  }, [events, status.state, ttsSettings]);
-
-  useEffect(() => {
-    if (status.state === "disconnected") {
-      cancelSpeech();
-      lastSpokenId.current = null;
-    }
-  }, [status.state]);
 
   useEffect(
     () => () => {
@@ -397,24 +379,22 @@ export function useLiveRoomController() {
 
   const disconnect = useCallback(async () => {
     await disconnectLiveRoom();
-    setStatus((current) => ({
-      ...current,
+    applyStatus({
+      ...statusRef.current,
       state: "disconnected",
       message: "已断开直播间",
       attempt: 0,
-    }));
+    });
     setRoom(null);
     setPopularity(0);
     setOnlineRank(null);
     setOnlineRankError("");
-  }, []);
+  }, [applyStatus]);
 
   const toggleAutoSpeak = useCallback(() => {
-    const next = { ...ttsSettings, autoSpeak: !ttsSettings.autoSpeak };
-    setTtsSettings(next);
-    saveTtsSettings(next);
-    if (!next.autoSpeak) cancelSpeech();
-  }, [ttsSettings]);
+    const current = ttsSettingsRef.current;
+    saveTtsSettings({ ...current, autoSpeak: !current.autoSpeak });
+  }, []);
 
   const clearEvents = useCallback(() => setEvents([]), []);
 
