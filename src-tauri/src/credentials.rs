@@ -5,14 +5,29 @@ const CREDENTIAL_SERVICE: &str = "wjz.bilimaku.desktop";
 /// 哔哩哔哩 Web 会话在凭据库中的条目名。
 const BILIBILI_SESSION_ACCOUNT: &str = "bilibili-web-session";
 
+// 凭据库不随临时配置目录隔离。测试进程使用独立服务和账号，绝不覆盖正在使用的登录态。
+#[cfg(test)]
+fn test_entry_names() -> (String, &'static str) {
+    (
+        format!("wjz.bilimaku.test.{}", std::process::id()),
+        "test-web-session",
+    )
+}
+
 /// 打开哔哩哔哩会话对应的系统凭据条目。
 ///
 /// Windows 使用凭据管理器，macOS 使用钥匙串，其他 *nix 使用 Secret Service。
 /// 系统没有可用凭据服务时（例如未启动 Secret Service 的精简 Linux 桌面），
 /// 这里会返回错误，调用方需要降级成不持久化登录态，而不是中断整个应用。
 fn session_entry() -> Result<Entry, String> {
-    Entry::new(CREDENTIAL_SERVICE, BILIBILI_SESSION_ACCOUNT)
-        .map_err(|error| format!("打开系统凭据库失败：{error}"))
+    #[cfg(not(test))]
+    let entry = Entry::new(CREDENTIAL_SERVICE, BILIBILI_SESSION_ACCOUNT);
+    #[cfg(test)]
+    let entry = {
+        let (service, account) = test_entry_names();
+        Entry::new(&service, account)
+    };
+    entry.map_err(|error| format!("打开系统凭据库失败：{error}"))
 }
 
 /// 返回当前系统是否存在可用的凭据库，供设置页提示用户。
@@ -53,6 +68,13 @@ mod tests {
     fn reports_a_stable_service_and_account_name() {
         assert_eq!(CREDENTIAL_SERVICE, "wjz.bilimaku.desktop");
         assert_eq!(BILIBILI_SESSION_ACCOUNT, "bilibili-web-session");
+    }
+
+    #[test]
+    fn tests_never_target_the_application_session() {
+        let (service, account) = test_entry_names();
+        assert_ne!(service, CREDENTIAL_SERVICE);
+        assert_ne!(account, BILIBILI_SESSION_ACCOUNT);
     }
 
     /// 凭据库可用时，写入、读取与删除必须构成完整闭环；
