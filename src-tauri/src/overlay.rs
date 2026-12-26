@@ -7,6 +7,9 @@ use tauri::{
     WebviewUrl, WebviewWindow, WebviewWindowBuilder,
 };
 
+#[cfg(windows)]
+mod topmost;
+
 pub const SETTINGS_EVENT: &str = "overlay://settings";
 pub const PREVIEW_EVENT: &str = "overlay://preview";
 pub const WINDOW_STATE_EVENT: &str = "overlay://window-state";
@@ -369,35 +372,14 @@ fn apply_window_options(
     Ok(())
 }
 
-#[tauri::command]
-pub async fn open_overlay(
-    app: AppHandle,
-    store: State<'_, AppConfigStore>,
-    kind: String,
-    settings: Value,
-    options: OverlayWindowOptions,
-) -> Result<(), String> {
-    let label = overlay_label(&kind)?;
-    store.set_overlay_settings(settings)?;
-
-    if let Some(window) = app.get_webview_window(label) {
-        apply_window_options(
-            &window,
-            &kind,
-            &options,
-            store.inner(),
-            SidebarGeometryMode::Preserve,
-        )?;
-        window
-            .show()
-            .map_err(|error| format!("显示悬浮窗失败：{error}"))?;
-        store.set_overlay_auto_open(&kind, true)?;
-        emit_window_state(&app, &kind, true)?;
-        return Ok(());
-    }
-
+fn create_overlay(
+    app: &AppHandle,
+    label: &str,
+    kind: &str,
+    options: &OverlayWindowOptions,
+) -> Result<WebviewWindow, String> {
     let url = WebviewUrl::App(format!("index.html?overlay={kind}").into());
-    let mut builder = WebviewWindowBuilder::new(&app, label, url)
+    let mut builder = WebviewWindowBuilder::new(app, label, url)
         .title(if kind == "danmaku" {
             "bilimaku 弹幕悬浮层"
         } else {
@@ -417,19 +399,37 @@ pub async fn open_overlay(
             .inner_size(options.width, options.height)
             .resizable(false)
     };
-    let window = builder
+    builder
         .build()
-        .map_err(|error| format!("创建悬浮窗失败：{error}"))?;
-    apply_window_options(
-        &window,
-        &kind,
-        &options,
-        store.inner(),
-        SidebarGeometryMode::Restore,
-    )?;
+        .map_err(|error| format!("创建悬浮窗失败：{error}"))
+}
+
+#[tauri::command]
+pub async fn open_overlay(
+    app: AppHandle,
+    store: State<'_, AppConfigStore>,
+    kind: String,
+    settings: Value,
+    options: OverlayWindowOptions,
+) -> Result<(), String> {
+    let label = overlay_label(&kind)?;
+    store.set_overlay_settings(settings)?;
+
+    let (window, mode) = match app.get_webview_window(label) {
+        Some(window) => (window, SidebarGeometryMode::Preserve),
+        None => (
+            create_overlay(&app, label, &kind, &options)?,
+            SidebarGeometryMode::Restore,
+        ),
+    };
+    apply_window_options(&window, &kind, &options, store.inner(), mode)?;
     window
         .show()
         .map_err(|error| format!("显示悬浮窗失败：{error}"))?;
+    #[cfg(windows)]
+    if label == DANMAKU_LABEL {
+        topmost::watch(&window)?;
+    }
     store.set_overlay_auto_open(&kind, true)?;
     emit_window_state(&app, &kind, true)?;
     Ok(())
