@@ -213,6 +213,8 @@ chinese-roberta-wwm-ext-large/
 
 第一次试听需要加载 PyTorch、Chinese BERT 与音色权重，耗时会明显高于后续播报；环境就绪后，BiliMaku 会复用常驻推理进程。更详细的目录探测、环境缓存与适配器说明见 [TTS 架构文档](docs/tts-model-package.md)。
 
+使用上述 hoyoTTS 的 `G_78000.pth` 并选择 **派蒙** 时，可直接输入英文或中英混合弹幕，例如「大家晚上好，Welcome to my live stream!」。英语发音适配器随应用提供，不需要重新导入音色、额外安装英语 BERT 或联网合成。
+
 常见问题：
 
 - **导入后没有出现模型**：确认选择的是模型根目录，并检查 `G_<step>.pth` 是否为完整权重而非 Git LFS 指针；

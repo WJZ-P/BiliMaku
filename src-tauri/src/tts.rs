@@ -28,7 +28,7 @@ const LEGACY_MANIFEST_FILE: &str = "bilicast-tts.json";
 const CHINESE_BERT_DIRECTORY: &str = "chinese-roberta-wwm-ext-large";
 const MAX_AUDIO_BYTES: u64 = 100 * 1024 * 1024;
 const BERT_VITS2_ADAPTER_ID: &str = "bert-vits2";
-const BERT_VITS2_ADAPTER_CACHE_VERSION: &str = "bert-vits2-v3";
+const BERT_VITS2_ADAPTER_CACHE_VERSION: &str = "bert-vits2-v4";
 const TTS_ENVIRONMENT_CACHE_VERSION: &str = "tts-environment-v2";
 const TTS_WORKER_IPC_PREFIX: &str = "BILIMAKU_TTS_IPC:";
 const TTS_WORKER_STDERR_TAIL_LINES: usize = 80;
@@ -42,6 +42,22 @@ const BERT_VITS2_ADAPTER_FILES: &[(&str, &[u8])] = &[
     (
         "infer.py",
         include_bytes!("../resources/tts-adapters/bert-vits2/infer.py"),
+    ),
+    (
+        "english.py",
+        include_bytes!("../resources/tts-adapters/bert-vits2/english.py"),
+    ),
+    (
+        "english.npz",
+        include_bytes!("../resources/tts-adapters/bert-vits2/english.npz"),
+    ),
+    (
+        "cmu.gz",
+        include_bytes!("../resources/tts-adapters/bert-vits2/cmu.gz"),
+    ),
+    (
+        "CMUDICT-LICENSE",
+        include_bytes!("../resources/tts-adapters/bert-vits2/CMUDICT-LICENSE"),
     ),
     (
         "README.md",
@@ -560,13 +576,17 @@ fn expand_arg(
         .replace("{speed}", &format!("{:.3}", request.speed))
 }
 
-fn ensure_builtin_adapter(app: &AppHandle, adapter: &str) -> Result<PathBuf, String> {
+fn builtin_adapter_dir(app: &AppHandle, adapter: &str) -> Result<PathBuf, String> {
     if adapter != BERT_VITS2_ADAPTER_ID {
         return Err(format!("内置 TTS 适配器 {adapter} 尚未注册"));
     }
-    let adapter_dir = registry_dir(app)?
+    Ok(registry_dir(app)?
         .join("tts-adapters")
-        .join(BERT_VITS2_ADAPTER_CACHE_VERSION);
+        .join(BERT_VITS2_ADAPTER_CACHE_VERSION))
+}
+
+fn ensure_builtin_adapter(app: &AppHandle, adapter: &str) -> Result<PathBuf, String> {
+    let adapter_dir = builtin_adapter_dir(app, adapter)?;
     for (relative_path, expected) in BERT_VITS2_ADAPTER_FILES {
         let destination = adapter_dir.join(relative_path);
         if let Some(parent) = destination.parent() {
@@ -595,7 +615,7 @@ fn builtin_worker_config(
     adapter: &str,
     python_fallback: &str,
 ) -> Result<BuiltinTtsWorkerConfig, String> {
-    let adapter_dir = ensure_builtin_adapter(app, adapter)?;
+    let adapter_dir = builtin_adapter_dir(app, adapter)?;
     let python_program = resolve_builtin_python(app, installed, adapter, python_fallback)?;
     let model_dir = fs::canonicalize(&installed.model_dir)
         .map_err(|error| format!("读取 TTS 模型目录失败：{error}"))?;
@@ -850,6 +870,8 @@ async fn ensure_builtin_worker(
         record_tts_diagnostic(app, "tts-worker-replaced", None, detail);
     }
 
+    // 仅在启动新进程时校验、释放适配器，复用常驻进程时不为每条弹幕重读英文资源。
+    ensure_builtin_adapter(app, BERT_VITS2_ADAPTER_ID)?;
     if let Some(mut previous) = slot.take() {
         let _ = previous.child.kill().await;
     }

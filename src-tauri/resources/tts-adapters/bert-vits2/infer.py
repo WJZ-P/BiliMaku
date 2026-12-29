@@ -18,6 +18,26 @@ MIB = 1024 * 1024
 MIN_COMMIT_HEADROOM_MB = 1024
 MEMORY_CLEANUP_HEADROOM_MB = 2048
 MIN_GPU_HEADROOM_MB = 768
+ENGLISH_RUN = re.compile(r"[A-Za-z0-9]+(?:[ '’_-]+[A-Za-z0-9]+)*")
+
+
+def language_runs(segment: str):
+    """Split before Chinese normalization, which intentionally removes Latin letters."""
+    if not re.search("[A-Za-z]", segment):
+        yield "ZH", segment
+        return
+    start = 0
+    for match in ENGLISH_RUN.finditer(segment):
+        if not re.search("[A-Za-z]", match.group()):
+            continue
+        before = segment[start:match.start()].strip()
+        if re.search(r"[\u4e00-\u9fa5\d]", before):
+            yield "ZH", before
+        yield "EN", match.group()
+        start = match.end()
+    tail = segment[start:].strip()
+    if re.search(r"[\u4e00-\u9fa5\d]", tail):
+        yield "ZH", tail
 
 
 def parse_args() -> argparse.Namespace:
@@ -166,8 +186,16 @@ class BertVits2Engine:
             **self.hps.model,
         ).to(self.device)
         self.generator.eval()
+        checkpoint = checkpoint_path(self.model_dir)
+        # An English prior is specific to the latent space it was trained against.
+        self.supports_english = (
+            checkpoint.name == "G_78000.pth"
+            and checkpoint.stat().st_size == 621696821
+            and getattr(self.hps.data.spk2id, "派蒙", None) == 129
+        )
+        self.english = None
         utils.load_checkpoint(
-            str(checkpoint_path(self.model_dir)),
+            str(checkpoint),
             self.generator,
             None,
             skip_optimizer=True,
@@ -263,6 +291,26 @@ class BertVits2Engine:
             self.torch.LongTensor(language),
         )
 
+    def synthesize_chinese(self, segment, speaker, speed):
+        bert, phones, tones, languages = self.prepare_text(segment)
+        phones = phones.to(self.device).unsqueeze(0)
+        tones = tones.to(self.device).unsqueeze(0)
+        languages = languages.to(self.device).unsqueeze(0)
+        bert = bert.to(self.device).unsqueeze(0)
+        lengths = self.torch.LongTensor([phones.size(1)]).to(self.device)
+        return self.generator.infer(
+            phones,
+            lengths,
+            speaker,
+            tones,
+            languages,
+            bert,
+            sdp_ratio=0.2,
+            noise_scale=0.6,
+            noise_scale_w=0.8,
+            length_scale=1.0 / speed,
+        )[0][0, 0].cpu().float().numpy()
+
     def synthesize_audio(self, text: str, voice: str, speed: float):
         voice = voice.strip() or self.default_voice
         if voice not in self.hps.data.spk2id:
@@ -278,36 +326,23 @@ class BertVits2Engine:
 
         speed = min(4.0, max(0.25, speed))
         speaker = self.torch.LongTensor([self.hps.data.spk2id[voice]]).to(self.device)
+        bilingual = self.supports_english and voice == "派蒙"
         generated = []
+        pause = self.np.zeros(int(self.hps.data.sampling_rate * 0.18), dtype=self.np.float32)
         with self.torch.inference_mode():
             for segment in segments:
-                bert, phones, tones, languages = self.prepare_text(segment)
-                phones = phones.to(self.device).unsqueeze(0)
-                tones = tones.to(self.device).unsqueeze(0)
-                languages = languages.to(self.device).unsqueeze(0)
-                bert = bert.to(self.device).unsqueeze(0)
-                lengths = self.torch.LongTensor([phones.size(1)]).to(self.device)
-                audio = self.generator.infer(
-                    phones,
-                    lengths,
-                    speaker,
-                    tones,
-                    languages,
-                    bert,
-                    sdp_ratio=0.2,
-                    noise_scale=0.6,
-                    noise_scale_w=0.8,
-                    length_scale=1.0 / speed,
-                )[0][0, 0].data.cpu().float().numpy()
-                generated.append(audio)
-
-        silence = self.np.zeros(
-            int(self.hps.data.sampling_rate * 0.18), dtype=self.np.float32
-        )
-        combined = generated[0]
-        for audio in generated[1:]:
-            combined = self.np.concatenate((combined, silence, audio))
-        return combined
+                if generated:
+                    generated.append(pause)
+                runs = language_runs(segment) if bilingual else [("ZH", segment)]
+                for language, part in runs:
+                    if language == "ZH":
+                        generated.append(self.synthesize_chinese(part, speaker, speed))
+                        continue
+                    if self.english is None:
+                        from english import EnglishAdapter
+                        self.english = EnglishAdapter(self.adapter_dir, self.device)
+                    generated.extend(self.english.synthesize(part, self.generator, speaker, speed))
+        return self.np.concatenate(generated)
 
     def synthesize_to_file(
         self, text: str, voice: str, speed: float, output: Path

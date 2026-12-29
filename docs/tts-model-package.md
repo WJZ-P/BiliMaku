@@ -68,7 +68,11 @@ src-tauri/resources/tts-adapters/bert-vits2/
 └─ upstream/
 ```
 
-构建时这些文件通过 `include_bytes!` 嵌入 bilimaku。后端把当前版本释放到应用数据目录下的 `tts-adapters/bert-vits2-v2`，随后用选中的原始模型目录作为只读权重来源。
+构建时这些文件通过 `include_bytes!` 嵌入 bilimaku。后端把当前版本释放到应用数据目录下的 `tts-adapters/bert-vits2-v4`，随后用选中的原始模型目录作为只读权重来源。
+
+从 v1.0.7 开始，hoyoTTS 的 `G_78000.pth`（621696821 字节，派蒙 ID 129）支持派蒙中英混读。适配器在中文规范化前拆分英文，优先查 [CMUdict](https://github.com/cmusphinx/cmudict)，未登录词使用字母转音素网络，再用英语声学网络预测时长和隐变量分布，复用原模型的派蒙音色、逆流和解码器。两种网络与词典共约 3.6 MiB，首次读英文时加载，不下载新依赖。其他音色和其他权重版本仍使用原路径。
+
+英语网络使用 [LJ Speech 1.1](https://keithito.com/LJ-Speech-Dataset/) 的公开英语语料子集训练，不是英语配音演员录制的派蒙音频。专有名词、缩写和重音仍可能有偏差。[复训与校准步骤](../scripts/train-english/README.md)。
 
 自定义模型被选中后，Rust 会启动一个通过 JSON Lines/stdin/stdout 通信的常驻 Python worker。worker 一次性完成 PyTorch 导入、生成器权重载入、Chinese BERT 载入和 CUDA 预热，然后保留模型与约 1.5 GiB 显存，后续试听和直播播报只发送文本、音色、语速与输出路径。相同模型、Python 和 BERT 组合会复用同一个 worker；切换模型时终止旧 worker，程序退出时由 `kill_on_drop` 回收。
 
