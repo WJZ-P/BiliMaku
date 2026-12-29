@@ -39,7 +39,15 @@ class EnglishTests(unittest.TestCase):
         self.assertGreater(len(chunks), 1)
         self.assertTrue(all(0 < len(chunk) <= MAX_PHONES for chunk in chunks))
 
-    def test_voice_routing_and_decoder_input(self):
+    def test_approved_native_readings(self):
+        for text, cues, weak in (
+            ("Good morning", "古德猫宁", [1]),
+            ("My name is Paimon", "麦内姆伊兹派蒙", [2, 4]),
+            ("Nice to meet you", "奈斯兔米丘", [1]),
+        ):
+            self.assertEqual(list(self.adapter.pronunciations(text)), [(cues, weak)])
+
+    def test_english_uses_the_chinese_encoder_and_omits_carrier_vowels(self):
         engine = BertVits2Engine.__new__(BertVits2Engine)
         engine.torch, engine.np, engine.device = torch, np, "cpu"
         engine.hps = SimpleNamespace(data=SimpleNamespace(
@@ -49,25 +57,44 @@ class EnglishTests(unittest.TestCase):
         engine.supports_english = True
         calls = []
 
+        def prepare(cues):
+            calls.append(("prepare", cues))
+            length = len(cues) * 4 + 5
+            return torch.zeros(1024, length), *(torch.zeros(length).long() for _ in range(3))
+
+        def encode(phones, lengths, tones, languages, bert, g):
+            self.assertEqual(g.item(), 129)
+            x = torch.arange(phones.size(-1))[None, None].float()
+            return x, x, torch.full_like(x, -100), torch.ones_like(x)
+
         def flow(latent, mask, g, reverse):
             self.assertTrue(reverse)
             self.assertEqual(g.item(), 129)
             self.assertTrue(torch.isfinite(latent).all())
-            self.assertEqual(latent.size(1), 192)
-            calls.append(("EN", latent.size(2)))
+            calls.append(("frames", latent.flatten().round().tolist()))
             return latent
 
-        engine.generator = SimpleNamespace(emb_g=lambda sid: sid, flow=flow, dec=lambda x, g: x)
-        engine.synthesize_chinese = lambda part, *_: calls.append(("ZH", part)) or np.ones(1)
+        engine.prepare_text = prepare
+        engine.generator = SimpleNamespace(
+            emb_g=lambda sid: sid, flow=flow, dec=lambda x, g: x, enc_p=encode,
+            dp=lambda x, *_args, **_kwargs: torch.ones_like(x),
+            sdp=lambda x, *_args, **_kwargs: torch.ones_like(x),
+            infer=lambda *_args, **_kwargs: (torch.ones(1, 1, 1),),
+        )
+        engine.synthesize_audio("Good morning", "派蒙", 1.1)
+        self.assertEqual(calls[0], ("prepare", "古德猫宁"))
+        # 7 is the onset of 德. Skip its trailing blank and final but keep 猫.
+        self.assertEqual(set(calls[1][1]), set(range(21)) - {8, 9})
+        calls.clear()
         engine.synthesize_audio("你好Hello world主播", "派蒙", 1)
-        self.assertEqual([lang for lang, _ in calls], ["ZH", "EN", "ZH"])
+        self.assertEqual([s for kind, s in calls if kind == "prepare"], ["你好", "哈喽沃尔德", "主播"])
         slow = engine.synthesize_audio("Hello world", "派蒙", 0.8)
         fast = engine.synthesize_audio("Hello world", "派蒙", 1.3)
         self.assertGreater(len(slow), len(fast))
         engine.synthesize_audio("原样Hello", "其他", 1)
         engine.supports_english = False
         engine.synthesize_audio("保持原样Hello", "派蒙", 1)
-        self.assertEqual(calls[-2:], [("ZH", "原样Hello"), ("ZH", "保持原样Hello")])
+        self.assertEqual(calls[-2:], [("prepare", "原样Hello"), ("prepare", "保持原样Hello")])
 
 
 if __name__ == "__main__":

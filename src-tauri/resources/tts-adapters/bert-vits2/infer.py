@@ -187,7 +187,7 @@ class BertVits2Engine:
         ).to(self.device)
         self.generator.eval()
         checkpoint = checkpoint_path(self.model_dir)
-        # An English prior is specific to the latent space it was trained against.
+        # The pronunciation timing rules are verified for this Chinese phone layout.
         self.supports_english = (
             checkpoint.name == "G_78000.pth"
             and checkpoint.stat().st_size == 621696821
@@ -291,13 +291,17 @@ class BertVits2Engine:
             self.torch.LongTensor(language),
         )
 
-    def synthesize_chinese(self, segment, speaker, speed):
+    def synthesize_chinese(self, segment, speaker, speed, *, weak=None):
         bert, phones, tones, languages = self.prepare_text(segment)
         phones = phones.to(self.device).unsqueeze(0)
         tones = tones.to(self.device).unsqueeze(0)
         languages = languages.to(self.device).unsqueeze(0)
         bert = bert.to(self.device).unsqueeze(0)
         lengths = self.torch.LongTensor([phones.size(1)]).to(self.device)
+        if weak is not None:
+            return self._native_english(
+                phones, lengths, speaker, tones, languages, bert, speed, weak
+            )
         return self.generator.infer(
             phones,
             lengths,
@@ -310,6 +314,30 @@ class BertVits2Engine:
             noise_scale_w=0.8,
             length_scale=1.0 / speed,
         )[0][0, 0].cpu().float().numpy()
+
+    def _native_english(self, phones, lengths, speaker, tones, languages, bert, speed, weak):
+        """Use the original Chinese encoder and voice; shorten English consonant carriers."""
+        torch, net = self.torch, self.generator
+        voice = net.emb_g(speaker).unsqueeze(-1)
+        x, mean, log_std, mask = net.enc_p(phones, lengths, tones, languages, bert, g=voice)
+        log_duration = (
+            net.dp(x, mask, g=voice) * 0.82
+            + net.sdp(x, mask, g=voice, reverse=True, noise_scale=0.8) * 0.18
+        )
+        # 02-B used a length scale of 0.84 at the user's 1.1x speech rate.
+        durations = (log_duration.exp() * (0.924 / speed)).ceil()[0, 0]
+        # Each cue is a two-phone Chinese syllable. With interspersed blanks the
+        # first onset is at 3; shorten its lead-in and omit the placeholder final.
+        if weak:
+            onset = 3 + 4 * torch.tensor(weak, device=self.device)
+            keep = torch.cat((onset - 1, onset))
+            durations[keep] = (durations[keep] * 0.88).round()
+            durations[torch.cat((onset + 1, onset + 2))] = 0
+        frames = torch.repeat_interleave(torch.cat((mean, log_std), 1), durations.long(), dim=-1)
+        mu, log_sigma = frames.chunk(2, dim=1)
+        z = mu + torch.randn_like(mu) * log_sigma.exp() * 0.6
+        latent = net.flow(z, torch.ones_like(z[:, :1]), g=voice, reverse=True)
+        return net.dec(latent, g=voice)[0, 0].cpu().float().numpy()
 
     def synthesize_audio(self, text: str, voice: str, speed: float):
         voice = voice.strip() or self.default_voice
@@ -341,7 +369,8 @@ class BertVits2Engine:
                     if self.english is None:
                         from english import EnglishAdapter
                         self.english = EnglishAdapter(self.adapter_dir, self.device)
-                    generated.extend(self.english.synthesize(part, self.generator, speaker, speed))
+                    for cues, weak in self.english.pronunciations(part):
+                        generated.append(self.synthesize_chinese(cues, speaker, speed, weak=weak))
         return self.np.concatenate(generated)
 
     def synthesize_to_file(

@@ -1,4 +1,4 @@
-"""English pronunciation and latent prior for the hoyoTTS G_78000 decoder."""
+"""Map English to pronunciation cues for the original Chinese hoyoTTS encoder."""
 from __future__ import annotations
 
 import gzip
@@ -10,10 +10,9 @@ import torch
 from torch import nn
 
 
-# CMUdict phones 1..69, 0 = inter-phone blank, 71 = punctuation during training.
+# CMUdict IDs 1..69; zero is the CTC blank.
 WORD = 70
-EDGE = 72
-MAX_PHONES = 128
+MAX_PHONES = 72
 DIGITS = "zero one two three four five six seven eight nine".split()
 INITIALISMS = frozenset(
     "ai api cpu gpu gpt gg mvp npc obs pc pk qq rtx tts usb vip vr wc wcg "
@@ -49,34 +48,6 @@ class G2P(nn.Module):
         return self.out(hidden).view(len(x), x.shape[1] * 2, -1)
 
 
-class Prior(nn.Module):
-    """Predict Gaussian parameters and durations in the frozen model's flow space."""
-
-    def __init__(self):
-        super().__init__()
-        self.inp = nn.Embedding(73, 192)
-        self.layers = nn.ModuleList(
-            nn.Sequential(nn.LayerNorm(192), nn.Linear(192, 192), nn.SiLU(), nn.Dropout(0.13))
-            for _ in range(4)
-        )
-        self.conv = nn.ModuleList(nn.Conv1d(192, 192, 5, padding=2) for _ in self.layers)
-        self.gru = nn.GRU(192, 96, 2, bidirectional=True, batch_first=True, dropout=0.13)
-        self.norm = nn.LayerNorm(192)
-        self.out = nn.Linear(192, 384)
-        self.dur = nn.Sequential(nn.Linear(192, 96), nn.SiLU(), nn.Dropout(0.18), nn.Linear(96, 1))
-        nn.init.zeros_(self.out.weight)
-        nn.init.zeros_(self.out.bias)
-
-    def forward(self, p, lengths):
-        mask = (torch.arange(p.shape[1], device=p.device)[None, :] < lengths[:, None]).unsqueeze(-1)
-        x = self.inp(p) * mask
-        for layer, conv in zip(self.layers, self.conv):
-            x = (x + conv((layer(x) * mask).transpose(1, 2)).transpose(1, 2)) * mask
-        x = self.norm(self.gru(x)[0])
-        mean, log_std = self.out(x).chunk(2, -1)
-        return mean, log_std.clamp(-3, 1.2), self.dur(x.detach()).squeeze(-1)
-
-
 class EnglishAdapter:
     def __init__(self, directory: Path, device: str):
         with gzip.open(directory / "cmu.gz", "rt", encoding="ascii") as stream:
@@ -94,19 +65,17 @@ class EnglishAdapter:
             self.lexicon[word] = [phones.index(p) for p in pronunciation.split()]
         self.letter_a = [phones.index("EY1")]
         self.device = device
-        # Keep inference-only arrays pickle-free. Neither module contains speaker weights.
-        with torch.random.fork_rng(devices=[]), np.load(directory / "english.npz", allow_pickle=False) as arrays:
+        self.names = [phone.rstrip("012") for phone in phones]
+        with torch.random.fork_rng(devices=[]), np.load(directory / "g2p.npz", allow_pickle=False) as arrays:
             self.g2p = G2P(len(phones))
-            self.prior = Prior()
-            for prefix, module in (("g.", self.g2p), ("p.", self.prior)):
-                module.load_state_dict({
-                    name: torch.from_numpy(arrays[prefix + name]) for name in module.state_dict()
-                })
-                module.to(device).eval().requires_grad_(False)
+            self.g2p.load_state_dict({name: torch.from_numpy(arrays[name]) for name in arrays})
+            self.g2p.to(device).eval().requires_grad_(False)
 
     def _word(self, raw: str):
         word = raw.lower()
-        if word in ALIASES:
+        if raw == "A":
+            yield self.letter_a
+        elif word in ALIASES:
             for part in ALIASES[word].split():
                 yield from self._word(part)
         elif word.isdigit():
@@ -143,19 +112,101 @@ class EnglishAdapter:
         if current:
             yield current
 
-    def synthesize(self, text, generator, speaker, speed):
-        # Reuse the selected voice embedding, inverse flow and decoder, not an external voice.
-        conditioning = generator.emb_g(speaker).unsqueeze(-1)
-        for phones in self.chunks(text):
-            tokens = [EDGE]
-            for phone in [*phones, EDGE]:
-                tokens.extend((0, phone))
-            x = torch.tensor([tokens], device=self.device)
-            lengths = torch.tensor([len(tokens)], device=self.device)
-            mean, log_std, duration = self.prior(x, lengths)
-            counts = (duration[0].exp() * (1.15 / speed)).round().long().clamp(1, 32)
-            frames = torch.repeat_interleave(torch.cat((mean[0], log_std[0]), 1), counts, dim=0)
-            mu, sigma = frames.chunk(2, -1)
-            z = (mu + torch.randn_like(mu) * sigma.exp() * 0.6).T.unsqueeze(0)
-            latent = generator.flow(z, torch.ones_like(z[:, :1]), g=conditioning, reverse=True)
-            yield generator.dec(latent, g=conditioning)[0, 0].float().cpu().numpy()
+    def pronunciations(self, text: str):
+        """Yield short Mandarin encoder inputs and indices of consonant-only syllables."""
+        for chunk in self.chunks(text):
+            joined = " ".join("|" if p == WORD else self.names[p] for p in chunk)
+            # Link /t/ + /juː/ across a word boundary, as in “meet you”.
+            joined = joined.replace(" T | Y UW", " | CH UW")
+            cues = "".join(_syllables(word.split()) for word in joined.split(" | "))
+            weak = [m.start() - i - 1 for i, m in enumerate(re.finditer(r"\*", cues))]
+            yield cues.replace("*", ""), weak
+
+
+# ARPAbet -> Mandarin approximations. A star marks a carrier vowel that is
+# removed after duration prediction, so e.g. /d/ does not add a full “de”.
+VOWELS = {
+    "AA": "a", "AH": "a", "AE": "ai", "AO": "ao", "AW": "ao", "AY": "ai",
+    "EH": "ei", "EY": "ei", "IH": "i", "IY": "i", "OW": "ou", "UH": "u",
+    "UW": "u", "OY": "oi", "ER": "er",
+}
+CONSONANTS = {
+    "B": ("b", "布"), "CH": ("ch", "吃"), "D": ("d", "德"), "DH": ("d", "德"),
+    "F": ("f", "夫"), "G": ("g", "格"), "HH": ("h", "赫"), "JH": ("j", "吉"),
+    "K": ("k", "克"), "L": ("l", "尔"), "M": ("m", "姆"), "N": ("n", "恩"),
+    "NG": ("n", "恩"), "P": ("p", "普"), "R": ("r", "儿"), "S": ("s", "斯"),
+    "SH": ("sh", "什"), "T": ("t", "特"), "TH": ("s", "斯"), "V": ("w", "夫"),
+    "W": ("w", "乌"), "Y": ("y", "伊"), "Z": ("z", "兹"), "ZH": ("zh", "日"),
+}
+INITIALS = "- b ch d f g h j k l m n p r s sh t w y z zh".split()
+SYLLABLES = {
+    final: dict(zip(INITIALS, row, strict=True))
+    for final, row in {
+        "a":   "啊巴查达发嘎哈加卡拉马那帕拉撒沙塔哇呀扎扎",
+        "ai":  "艾拜柴呆菲盖海杰凯莱麦奈拍瑞赛晒泰外耶宰斋",
+        "ao":  "奥鲍超道佛高好焦考老猫闹泡绕扫少套沃摇早招",
+        "ei":  "诶贝彻德菲给嘿杰克雷眉内佩瑞塞谁特维耶贼这",
+        "ou":  "欧博抽斗否狗吼就口喽某诺剖柔搜手头沃优走周",
+        "i":   "伊比奇迪菲吉希吉奇里米尼皮瑞西希提维伊兹之",
+        "u":   "乌布初嘟夫古呼居库路木努普如苏书兔乌优租主",
+        "an":  "安班蝉丹凡甘汉简坎兰曼南潘染三山探万燕赞占",
+        "ang": "昂邦昌当方刚杭江康朗芒囊胖让桑商汤王阳藏张",
+        "en":  "恩本陈登分跟亨金肯棱门嫩盆人森深腾温音怎真",
+        "ing": "英冰清丁芬京星静轻灵明宁平铃星星听温英精景",
+        "in":  "因宾亲丁芬金欣金琴林敏您拼人欣心汀温因金真",
+        "ong": "翁崩冲东风工洪炯空龙蒙农朋荣松松通翁勇总中",
+    }.items()
+}
+
+# Frequent pronunciations where Mandarin syllable boundaries differ from English.
+PRONUNCIATIONS = {
+    "P AY M AA N": "派蒙", "HH AH L OW": "哈喽", "HH EH L OW": "哈喽",
+    "G UH D": "古德*", "M AO R N IH NG": "猫宁", "N AY S": "奈斯*",
+    "M AY": "麦", "N EY M": "内姆*", "IH Z": "伊兹*", "CH UW": "丘",
+    "EH V R IY W AH N": "艾弗*瑞万", "W ER L D": "沃尔*德*",
+    "W EH L K AH M": "维尔*卡姆*", "L AY V": "莱夫*", "S T R IY M": "斯*追姆*",
+    "TH AE NG K": "三克*", "TH AE NG K S": "三克*斯*", "F AO R": "佛",
+    "M AH CH": "马吃*", "K AE N": "看", "V EH R IY": "维瑞", "Y AO R": "哟尔*",
+    "G UH D B AY": "古德*拜", "AE N D": "安德*", "S IY": "西", "S UW P ER": "苏珀",
+    "T AH D EY": "图得", "AA R": "阿", "N UW": "牛", "Y IH R": "耶儿*",
+    "CH AE T": "拆特*", "AE M": "艾姆*", "W AH N": "万", "L AH V": "拉夫*",
+    "IH NG G L IH SH": "英格*力什*", "HH AE P IY": "哈皮", "Y EH S": "耶斯*",
+    "D AH B AH L Y UW": "达布*溜", "EH K S": "艾克*斯*", "EY CH": "诶吃*",
+}
+
+
+def _syllables(word: list[str]) -> str:
+    pronunciation = PRONUNCIATIONS.get(" ".join(word))
+    if pronunciation:
+        return pronunciation
+    result = []
+    i = 0
+    while i < len(word):
+        initial = "-"
+        if word[i] in CONSONANTS:
+            initial, carrier = CONSONANTS[word[i]]
+            i += 1
+            if i == len(word) or word[i] not in VOWELS:
+                result.append(carrier + "*")
+                continue
+        final = VOWELS[word[i]]
+        i += 1
+        if (i < len(word) and word[i] in ("N", "NG")
+                and (i + 1 == len(word) or word[i + 1] not in VOWELS)):
+            nasal = word[i]
+            i += 1
+            if final in ("u", "ou"):
+                final = "ong"
+            elif final == "i":
+                final = "i" + nasal.lower()
+            elif final == "ei":
+                final = "en"
+            else:
+                final = "a" + nasal.lower()
+        if final == "er":
+            result.append(("" if initial == "-" else SYLLABLES["ei"][initial]) + "尔")
+        elif final == "oi":
+            result.append(SYLLABLES["ou"][initial] + "伊")
+        else:
+            result.append(SYLLABLES[final][initial])
+    return "".join(result)

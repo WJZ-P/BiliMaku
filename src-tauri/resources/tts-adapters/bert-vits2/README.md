@@ -11,6 +11,6 @@ adapter detects its native `config.json`, generator checkpoint, and speaker map.
 
 The 派蒙 voice in the supported hoyoTTS G_78000 snapshot can also read
 English. `english.py` uses a compact pronunciation lexicon (`cmu.gz`, see
-`CMUDICT-LICENSE`) and two locally trained networks in `english.npz`.
-These predict phonemes, durations and acoustic features; the imported
-generator supplies the voice. Training instructions: `scripts/train-english/`.
+`CMUDICT-LICENSE`) and a letter-to-phoneme network in `g2p.npz`.
+The original Chinese encoder, duration predictors and decoder keep the
+voice consistent. Training instructions: `scripts/train-english/`.

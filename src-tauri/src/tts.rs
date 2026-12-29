@@ -28,7 +28,7 @@ const LEGACY_MANIFEST_FILE: &str = "bilicast-tts.json";
 const CHINESE_BERT_DIRECTORY: &str = "chinese-roberta-wwm-ext-large";
 const MAX_AUDIO_BYTES: u64 = 100 * 1024 * 1024;
 const BERT_VITS2_ADAPTER_ID: &str = "bert-vits2";
-const BERT_VITS2_ADAPTER_CACHE_VERSION: &str = "bert-vits2-v4";
+const BERT_VITS2_ADAPTER_CACHE_VERSION: &str = "bert-vits2-v5";
 const TTS_ENVIRONMENT_CACHE_VERSION: &str = "tts-environment-v2";
 const TTS_WORKER_IPC_PREFIX: &str = "BILIMAKU_TTS_IPC:";
 const TTS_WORKER_STDERR_TAIL_LINES: usize = 80;
@@ -48,8 +48,8 @@ const BERT_VITS2_ADAPTER_FILES: &[(&str, &[u8])] = &[
         include_bytes!("../resources/tts-adapters/bert-vits2/english.py"),
     ),
     (
-        "english.npz",
-        include_bytes!("../resources/tts-adapters/bert-vits2/english.npz"),
+        "g2p.npz",
+        include_bytes!("../resources/tts-adapters/bert-vits2/g2p.npz"),
     ),
     (
         "cmu.gz",
